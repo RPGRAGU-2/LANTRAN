@@ -1,0 +1,67 @@
+<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Send to PC</title>
+<style>
+:root{color-scheme:light dark}
+body{font:17px system-ui,sans-serif;max-width:32rem;margin:auto;padding:1.2rem}
+input,button{font:inherit;width:100%;box-sizing:border-box;padding:.8rem;margin:.4rem 0}
+button{background:#146c5a;color:#fff;border:0;border-radius:8px}
+progress{width:100%;height:1.2rem;accent-color:#146c5a}
+#log{font-size:.85rem;overflow-wrap:anywhere}
+</style>
+<h1>Send to PC</h1>
+<input id="pin" inputmode="numeric" placeholder="PIN shown on your PC">
+<input id="files" type="file" multiple>
+<button id="go">Send files</button>
+<progress id="bar" value="0" max="1"></progress>
+<p id="status">Keep this screen on while sending.</p>
+<div id="log"></div>
+<script>
+const $=id=>document.getElementById(id), CHUNK=8*1024*1024;
+const table=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xEDB88320^(n>>>1):n>>>1;return n>>>0});
+function crc(a){let c=-1;for(let i=0;i<a.length;i++)c=table[(c^a[i])&255]^(c>>>8);return (c^-1)>>>0}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const log=t=>{const p=document.createElement('p');p.textContent=t;$('log').prepend(p)};
+
+async function call(url,opt={}){
+  opt.headers={'X-PIN':$('pin').value.trim()};
+  opt.signal=AbortSignal.timeout?AbortSignal.timeout(120000):undefined;
+  const r=await fetch(url,opt), j=await r.json();
+  if(r.ok||r.status===409)return j;
+  throw Object.assign(new Error(j.error),{fatal:[400,403,507].includes(r.status)});
+}
+
+async function send(f,label){
+  const q=new URLSearchParams({name:f.name,size:f.size,mtime:f.lastModified});
+  let off=null, fails=0;
+  for(;;){
+    try{
+      if(off===null){const s=await call('/status?'+q);if(s.done)return 'already on PC';off=s.offset}
+      const data=new Uint8Array(await f.slice(off,off+CHUNK).arrayBuffer());
+      const j=await call('/upload?'+q+'&offset='+off+'&crc='+crc(data),{method:'PUT',body:data});
+      off=j.offset; fails=0;
+      $('bar').value=f.size?off/f.size:1;
+      $('status').textContent=label+' '+f.name+' '+Math.round($('bar').value*100)+'%';
+      if(j.done)return 'sent';
+    }catch(e){
+      if(e.fatal||++fails>60)throw e;
+      off=null;
+      $('status').textContent='Connection problem, retrying: '+e.message;
+      await sleep(Math.min(fails*1000,10000));
+    }
+  }
+}
+
+$('go').onclick=async()=>{
+  const list=[...$('files').files];
+  if(!list.length){$('status').textContent='Choose some files first.';return}
+  $('go').disabled=true;
+  let ok=0;
+  for(const [i,f] of list.entries()){
+    try{log(f.name+': '+await send(f,(i+1)+'/'+list.length));ok++}
+    catch(e){log(f.name+': FAILED, '+e.message);if(e.fatal)break}
+  }
+  $('status').textContent=ok+' of '+list.length+' files are on the PC.';
+  $('go').disabled=false;
+};
+</script>
