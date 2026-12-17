@@ -3,65 +3,101 @@
 <title>Send to PC</title>
 <style>
 :root{color-scheme:light dark}
-body{font:17px system-ui,sans-serif;max-width:32rem;margin:auto;padding:1.2rem}
-input,button{font:inherit;width:100%;box-sizing:border-box;padding:.8rem;margin:.4rem 0}
-button{background:#146c5a;color:#fff;border:0;border-radius:8px}
-progress{width:100%;height:1.2rem;accent-color:#146c5a}
-#log{font-size:.85rem;overflow-wrap:anywhere}
+body{font:16px system-ui,sans-serif;max-width:34rem;margin:auto;padding:1rem}
+button,input{font:inherit;padding:.5rem}
+#drop{display:block;border:2px dashed #146c5a;border-radius:8px;padding:1.5rem;text-align:center;margin:1rem 0}
+#drop.over{background:#146c5a33}
+li{margin:.8rem 0;overflow-wrap:anywhere}
+progress{width:100%;accent-color:#146c5a}
 </style>
 <h1>Send to PC</h1>
-<input id="pin" inputmode="numeric" placeholder="PIN shown on your PC">
-<input id="files" type="file" multiple>
-<button id="go">Send files</button>
-<progress id="bar" value="0" max="1"></progress>
-<p id="status">Keep this screen on while sending.</p>
-<div id="log"></div>
+<input id="pin" type="password" inputmode="numeric" placeholder="PIN">
+<label><input id="keep" type="checkbox"> Remember on this device</label>
+<label id="drop">Tap to choose files, or drop them here<br><input id="pick" type="file" multiple></label>
+<ul id="list"></ul>
+<button id="show">Show files on PC</button>
+<ul id="remote"></ul>
 <script>
-const $=id=>document.getElementById(id), CHUNK=8*1024*1024;
+const $=id=>document.getElementById(id), CHUNK=8*1024*1024, PARALLEL=3;
 const table=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xEDB88320^(n>>>1):n>>>1;return n>>>0});
 function crc(a){let c=-1;for(let i=0;i<a.length;i++)c=table[(c^a[i])&255]^(c>>>8);return (c^-1)>>>0}
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const log=t=>{const p=document.createElement('p');p.textContent=t;$('log').prepend(p)};
+const el=(tag,text)=>{const e=document.createElement(tag);e.textContent=text||'';return e};
+const store=f=>{try{return f(localStorage)}catch(e){return null}};
+$('pin').value=store(s=>s.getItem('pin'))||'';
+$('keep').checked=!!$('pin').value;
+$('pin').onchange=$('keep').onchange=()=>store(s=>$('keep').checked?s.setItem('pin',$('pin').value):s.removeItem('pin'));
 
-async function call(url,opt={}){
-  opt.headers={'X-PIN':$('pin').value.trim()};
-  opt.signal=AbortSignal.timeout?AbortSignal.timeout(120000):undefined;
-  const r=await fetch(url,opt), j=await r.json();
-  if(r.ok||r.status===409)return j;
-  throw Object.assign(new Error(j.error),{fatal:[400,403,507].includes(r.status)});
+async function call(url,opt={},ctl=new AbortController()){
+  const timer=setTimeout(()=>ctl.abort(),120000);
+  try{
+    const r=await fetch(url,{...opt,signal:ctl.signal,headers:{'X-PIN':$('pin').value.trim()}}), j=await r.json();
+    if(r.ok||r.status===409)return j;
+    throw Object.assign(new Error(j.error),{fatal:[400,403,429,507].includes(r.status)});
+  }finally{clearTimeout(timer)}
 }
 
-async function send(f,label){
-  const q=new URLSearchParams({name:f.name,size:f.size,mtime:f.lastModified});
+const queue=[];let active=0;
+function pump(){
+  while(active<PARALLEL&&queue.length){
+    const t=queue.shift();active++;
+    run(t).finally(()=>{active--;pump()});
+  }
+}
+function add(files){
+  for(const f of files){
+    const li=el('li'), t={f,label:el('div'),bar:el('progress'),btn:el('button')};
+    t.bar.max=1;li.append(t.label,t.bar,t.btn);$('list').append(li);
+    t.btn.onclick=()=>{
+      if(t.btn.textContent==='Retry')return start(t);
+      t.cancelled=true;t.ctl&&t.ctl.abort();
+      const i=queue.indexOf(t);
+      if(i>=0){queue.splice(i,1);show(t,'Cancelled','Retry')}
+    };
+    start(t);
+  }
+}
+function show(t,state,button){
+  t.label.textContent=t.f.name+': '+state;
+  t.btn.textContent=button||'';t.btn.hidden=!button;
+}
+function start(t){t.cancelled=false;show(t,'Waiting','Cancel');queue.push(t);pump()}
+
+async function run(t){
+  const f=t.f, q=new URLSearchParams({name:f.name,size:f.size,mtime:f.lastModified});
+  const req=(url,opt)=>{if(t.cancelled)throw new Error('cancelled');return call(url,opt,t.ctl=new AbortController())};
   let off=null, fails=0;
+  show(t,'Sending','Cancel');
   for(;;){
     try{
-      if(off===null){const s=await call('/status?'+q);if(s.done)return 'already on PC';off=s.offset}
+      if(off===null){const s=await req('/status?'+q);if(s.done)break;off=s.offset}
       const data=new Uint8Array(await f.slice(off,off+CHUNK).arrayBuffer());
-      const j=await call('/upload?'+q+'&offset='+off+'&crc='+crc(data),{method:'PUT',body:data});
-      off=j.offset; fails=0;
-      $('bar').value=f.size?off/f.size:1;
-      $('status').textContent=label+' '+f.name+' '+Math.round($('bar').value*100)+'%';
-      if(j.done)return 'sent';
+      const j=await req('/upload?'+q+'&offset='+off+'&crc='+crc(data),{method:'PUT',body:data});
+      off=j.offset;fails=0;t.bar.value=f.size?off/f.size:1;
+      if(j.done)break;
     }catch(e){
-      if(e.fatal||++fails>60)throw e;
+      if(t.cancelled)return show(t,'Cancelled','Retry');
+      if(e.fatal||++fails>30)return show(t,'Failed, '+e.message,'Retry');
       off=null;
-      $('status').textContent='Connection problem, retrying: '+e.message;
-      await sleep(Math.min(fails*1000,10000));
+      await new Promise(r=>setTimeout(r,Math.min(fails*1000,10000)));
     }
   }
+  t.bar.value=1;show(t,'On the PC');
 }
 
-$('go').onclick=async()=>{
-  const list=[...$('files').files];
-  if(!list.length){$('status').textContent='Choose some files first.';return}
-  $('go').disabled=true;
-  let ok=0;
-  for(const [i,f] of list.entries()){
-    try{log(f.name+': '+await send(f,(i+1)+'/'+list.length));ok++}
-    catch(e){log(f.name+': FAILED, '+e.message);if(e.fatal)break}
-  }
-  $('status').textContent=ok+' of '+list.length+' files are on the PC.';
-  $('go').disabled=false;
+$('pick').onchange=e=>{add(e.target.files);e.target.value=''};
+for(const type of ['dragover','dragleave','drop'])$('drop').addEventListener(type,e=>{
+  e.preventDefault();$('drop').classList.toggle('over',type==='dragover');
+  if(type==='drop')add(e.dataTransfer.files);
+});
+$('show').onclick=async()=>{
+  try{
+    const {files}=await call('/files');
+    $('remote').replaceChildren(...files.map(path=>{
+      const li=el('li'), b=el('button',path);
+      b.onclick=async()=>{try{location.href=(await call('/ticket?path='+encodeURIComponent(path))).url}catch(e){alert(e.message)}};
+      li.append(b);return li;
+    }));
+    if(!files.length)$('remote').append(el('li','No files yet.'));
+  }catch(e){alert(e.message)}
 };
 </script>

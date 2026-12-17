@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wifi-file-transfer"
+version = "1.0.0"
+description = "Send files from a phone to a PC over Wi-Fi"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.scripts]
+wifi-transfer = "transfer.__main__:main"
+
+[tool.setuptools]
+packages = ["transfer"]
+
+[tool.setuptools.package-data]
+transfer = ["web/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

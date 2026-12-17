@@ -1,0 +1,8 @@
+pin.hash
+pin.txt
+*.pem
+Received/
+__pycache__/
+transfer.log*
+*.egg-info/
+build/
